@@ -24,7 +24,11 @@ struct xk_params {
 
 struct xk_encoder {
   x264_t *enc;
-  xk_params params;
+  /* Effective settings used to validate encode calls and strip NAL framing. */
+  int width;
+  int height;
+  int csp;
+  int annexb;
 
   x264_picture_t pic_out;
   x264_nal_t *nals;
@@ -104,6 +108,10 @@ static void xk_params_restore(xk_params *params, const xk_managed *managed) {
 }
 
 xk_params *xk_params_create(int width, int height, int csp) {
+  if (width <= 0 || height <= 0) return NULL;
+  if (csp != XK_CSP_I400 && csp != XK_CSP_I420 && csp != XK_CSP_I422 && csp != XK_CSP_I444) {
+    return NULL;
+  }
   xk_params *params = calloc(1, sizeof(*params));
   if (!params) return NULL;
 
@@ -157,6 +165,8 @@ static int xk_params_apply(xk_params *params, const char *preset, const char *tu
     memcpy(params->tune, previous_tune, XK_TUNE_MAX);
     return result;
   }
+  /* The reset dropped the old block's owned strings (zones, stats, ...). */
+  x264_param_cleanup(&previous);
   xk_params_restore(params, &managed);
   return 0;
 }
@@ -252,18 +262,27 @@ xk_encoder *xk_encoder_open(const xk_params *params) {
   xk_encoder *encoder = calloc(1, sizeof(*encoder));
   if (!encoder) return NULL;
 
-  // x264_encoder_open() needs a mutable parameter block and keeps pointers to
-  // its internally allocated zones. The binding never exposes zones, but clear
-  // them so freeing both blocks can never free the same memory twice.
-  encoder->params = *params;
-  encoder->params.param.rc.zones = NULL;
-  encoder->params.param.rc.i_zones = 0;
+  /* x264_encoder_open() immediately copies and re-duplicates the parameter
+   * block into its own storage. Pass a temporary shallow copy: keeping a copy
+   * in the encoder would share the caller's strdup buffer and free it twice. */
+  x264_param_t work = params->param;
+  work.rc.zones = NULL;
+  work.rc.i_zones = 0;
+  work.param_free = NULL;
+  const int width = work.i_width;
+  const int height = work.i_height;
+  const int csp = work.i_csp;
+  const int annexb = work.b_annexb;
 
-  encoder->enc = x264_encoder_open(&encoder->params.param);
+  encoder->enc = x264_encoder_open(&work);
   if (!encoder->enc) {
     free(encoder);
     return NULL;
   }
+  encoder->width = width;
+  encoder->height = height;
+  encoder->csp = csp;
+  encoder->annexb = annexb;
   x264_picture_init(&encoder->pic_out);
   xk_encoder_clear_output(encoder);
   return encoder;
@@ -272,13 +291,14 @@ xk_encoder *xk_encoder_open(const xk_params *params) {
 void xk_encoder_close(xk_encoder *encoder) {
   if (!encoder) return;
   if (encoder->enc) x264_encoder_close(encoder->enc);
-  x264_param_cleanup(&encoder->params.param);
   free(encoder->blob);
   free(encoder);
 }
 
 int xk_encoder_parameters(const xk_encoder *encoder, xk_params *out) {
   if (!encoder || !encoder->enc || !out) return XK_ERROR;
+  /* Drop allocations owned by the output block before overwriting it. */
+  x264_param_cleanup(&out->param);
   x264_encoder_parameters(encoder->enc, &out->param);
   return 0;
 }
@@ -322,6 +342,9 @@ int xk_encode_planes(xk_encoder *encoder,
                      int width, int height, int csp, int64_t pts) {
   if (!encoder || !encoder->enc || !y) return XK_ERROR;
   if (width <= 0 || height <= 0) return XK_ERROR;
+  if (width != encoder->width || height != encoder->height || csp != encoder->csp) {
+    return XK_ERROR;
+  }
   switch (csp) {
     case XK_CSP_I400:
     case XK_CSP_I422:
@@ -443,19 +466,24 @@ int xk_flush(xk_encoder *encoder) {
 
 /* Returns the NAL payload without the transport framing x264 configured:
  * a start code for Annex-B output, a four-byte length for the other mode. */
-static const uint8_t *xk_nal_payload(const x264_nal_t *nal, int *size) {
+static const uint8_t *xk_nal_payload(const x264_nal_t *nal, int annexb, int *size) {
   const uint8_t *payload = nal->p_payload;
   int length = nal->i_payload;
-  if (length >= 4 && payload[0] == 0 && payload[1] == 0 && payload[2] == 0 && payload[3] == 1) {
-    payload += 4;
-    length -= 4;
-  } else if (length >= 3 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1) {
-    payload += 3;
-    length -= 3;
+  if (annexb) {
+    if (length >= 4 && payload[0] == 0 && payload[1] == 0 && payload[2] == 0 && payload[3] == 1) {
+      payload += 4;
+      length -= 4;
+    } else if (length >= 3 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1) {
+      payload += 3;
+      length -= 3;
+    }
   } else if (length >= 4) {
-    /* b_annexb=0: x264 prefixes the NAL with its four-byte size. */
-    int prefix = (payload[0] << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3];
-    if (prefix > 0 && prefix == length - 4) {
+    /* b_annexb=0: x264 prefixes the NAL with its four-byte size. A length
+     * whose big-endian prefix starts with zeros must not be mistaken for a
+     * start code, so only strip the prefix in this mode. */
+    uint32_t prefix = ((uint32_t)payload[0] << 24) | ((uint32_t)payload[1] << 16) |
+                      ((uint32_t)payload[2] << 8) | (uint32_t)payload[3];
+    if (prefix > 0 && prefix == (uint32_t)(length - 4)) {
       payload += 4;
       length -= 4;
     }
@@ -480,7 +508,7 @@ const uint8_t *xk_output_nal_data(const xk_encoder *encoder, int index, int *siz
   if (size) *size = 0;
   if (!encoder || index < 0 || index >= encoder->out_nal_count) return NULL;
   int length = 0;
-  const uint8_t *payload = xk_nal_payload(&encoder->nals[index], &length);
+  const uint8_t *payload = xk_nal_payload(&encoder->nals[index], encoder->annexb, &length);
   if (size) *size = length;
   return payload;
 }
@@ -531,7 +559,7 @@ const uint8_t *xk_output_blob(xk_encoder *encoder, int *size) {
   int payload_size = 0;
   for (int index = 0; index < count; index++) {
     int length = 0;
-    xk_nal_payload(&encoder->nals[index], &length);
+    xk_nal_payload(&encoder->nals[index], encoder->annexb, &length);
     payload_size += length;
   }
 
@@ -555,7 +583,7 @@ const uint8_t *xk_output_blob(xk_encoder *encoder, int *size) {
   int offset = 0;
   for (int index = 0; index < count; index++) {
     int length = 0;
-    const uint8_t *payload = xk_nal_payload(&encoder->nals[index], &length);
+    const uint8_t *payload = xk_nal_payload(&encoder->nals[index], encoder->annexb, &length);
     xk_write_i32(blob + header + index * 4, encoder->nals[index].i_type & 0x1f);
     xk_write_i32(blob + header + count * 4 + index * 4, offset);
     xk_write_i32(blob + header + count * 8 + index * 4, length);

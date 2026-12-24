@@ -175,7 +175,10 @@ class X264Param internal constructor(internal val handle: X264ParamsHandle) : Au
         return X264Native.paramsValidate(handle) == 0
     }
 
-    internal fun getInt(field: X264Field): Int = X264Native.paramsGetInt(handle, field.value)
+    internal fun getInt(field: X264Field): Int {
+        checkOpen()
+        return X264Native.paramsGetInt(handle, field.value)
+    }
 
     override fun close() {
         if (!closed) {
@@ -185,7 +188,11 @@ class X264Param internal constructor(internal val handle: X264ParamsHandle) : Au
     }
 
     override fun toString(): String =
-        "X264Param(${width}x$height $chromaFormat, bitDepth=$bitDepth, threads=$frameThreads)"
+        if (closed) {
+            "X264Param(closed)"
+        } else {
+            "X264Param(${width}x$height $chromaFormat, bitDepth=$bitDepth, threads=$frameThreads)"
+        }
 
     private fun apply(name: String, value: String): X264Param {
         checkOpen()

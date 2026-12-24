@@ -150,6 +150,52 @@ class X264Test {
     }
 
     @Test
+    fun keepsLengthPrefixFramingAndOwnedOptions() {
+        X264Param.create(width, height, X264ChromaFormat.I420, X264Preset.ULTRAFAST).use { param ->
+            param.set("bframes", 0)
+            param.set("keyint", 10)
+            param.set("annexb", false)
+            param.set("zones", "0,4,q=30")
+            param.logLevel = X264LogLevel.NONE
+            assertTrue(param.validate())
+
+            X264Encoder.open(param).use { encoder ->
+                encoder.headers().nals.forEach { nal ->
+                    assertEquals(nal.type, nal.data[0].toInt() and 0x1F, "length prefix left in header NAL")
+                }
+                val frames = ArrayList<X264Frame>()
+                repeat(4) { index -> encoder.encode(gradient(index))?.let(frames::add) }
+                frames.addAll(encoder.flush())
+                assertTrue(frames.isNotEmpty())
+                frames.flatMap { it.nals }.forEach { nal ->
+                    assertEquals(nal.type, nal.data[0].toInt() and 0x1F, "length prefix left in NAL")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun reapplyingPresetReleasesOwnedOptions() {
+        X264Param.create(width, height, X264ChromaFormat.I420, X264Preset.ULTRAFAST).use { param ->
+            param.set("zones", "0,10,q=30")
+            param.preset(X264Preset.ULTRAFAST)
+            assertTrue(param.validate())
+            X264Encoder.open(param).use { encoder ->
+                assertTrue(encoder.headers().nals.isNotEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun rejectsGettersAfterClose() {
+        val param = X264Param.create(width, height)
+        param.close()
+        assertFailsWith<IllegalStateException> { param.width }
+        assertFailsWith<IllegalStateException> { param.logLevel }
+        assertEquals("X264Param(closed)", param.toString())
+    }
+
+    @Test
     fun rejectsMalformedPictures() {
         assertFailsWith<IllegalArgumentException> {
             X264Picture(ByteArray(4), ByteArray(1), ByteArray(1), 64, 64, X264ChromaFormat.I420)
